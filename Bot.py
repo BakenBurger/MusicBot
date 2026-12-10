@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import socket
 import sys
 import time
 from collections import deque
@@ -27,6 +28,8 @@ VOLUME = os.getenv("VOLUME", "0.25")
 
 PREFIX = "$"
 MAX_QUEUE_DISPLAY = 15
+AUTOPLAY_HISTORY = 50        # don't recommend any of the last N played songs
+AUTOPLAY_MAX_DURATION = 900  # skip recommendations longer than 15 min (10-hour loops etc.)
 
 log = logging.getLogger("musicbot")
 
@@ -74,13 +77,17 @@ class GuildPlayer:
         self.text_channel: discord.abc.Messageable | None = None
         self.lock = asyncio.Lock()
         self.idle_since = time.monotonic()
+        self.last_played: Track | None = None  # seed for autoplay recommendations
+        self.history: deque[str] = deque(maxlen=AUTOPLAY_HISTORY)  # recent video IDs
 
     def reset(self):
         self.queue.clear()
         self.current = None
+        self.last_played = None  # so $stop doesn't trigger autoplay
 
 
 players: dict[int, GuildPlayer] = {}
+autoplay_guilds: set[int] = set()  # kept outside GuildPlayer so it survives reconnects
 startup_done = False
 
 
@@ -133,6 +140,36 @@ def fetch_tracks(query: str) -> list[Track]:
     return tracks
 
 
+def youtube_id(url: str) -> str | None:
+    """Pull the video ID out of a youtube.com/watch?v=... or youtu.be/... link."""
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if host.endswith("youtu.be"):
+        return parsed.path.lstrip("/") or None
+    if "youtube.com" in host:
+        return parse_qs(parsed.query).get("v", [None])[0]
+    return None
+
+
+def fetch_recommendations(video_id: str) -> list[tuple[str, Track]]:
+    """Songs from YouTube's auto-generated mix for a video, as (video_id, Track) pairs."""
+    opts = {**BASE_YDL_OPTS, "extract_flat": "in_playlist", "playlistend": 25}
+    mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(mix_url, download=False)
+
+    results = []
+    for entry in (info or {}).get("entries") or []:
+        if not entry or not entry.get("id"):
+            continue
+        duration = entry.get("duration")
+        if duration and duration > AUTOPLAY_MAX_DURATION:
+            continue
+        url = entry.get("webpage_url") or f"https://www.youtube.com/watch?v={entry['id']}"
+        results.append((entry["id"], Track(entry.get("title") or "Unknown Track", url)))
+    return results
+
+
 def resolve_stream(page_url: str) -> str:
     """Get a fresh direct audio stream URL for one track."""
     opts = {**BASE_YDL_OPTS, "format": "bestaudio*/best", "noplaylist": True}
@@ -167,9 +204,21 @@ async def play_next(guild: discord.Guild):
             return
 
         was_playing = player.current is not None
+        autoplay_tries = 3  # cap lookups if recommended songs keep failing
 
-        while player.queue:
+        while True:
+            if not player.queue and guild.id in autoplay_guilds and autoplay_tries > 0:
+                autoplay_tries -= 1
+                rec = await pick_recommendation(player)
+                if rec:
+                    player.queue.append(rec)
+            if not player.queue:
+                break
+
             track = player.queue.popleft()
+            vid = youtube_id(track.url)
+            if vid:
+                player.history.append(vid)
             try:
                 stream_url = await asyncio.to_thread(resolve_stream, track.url)
             except Exception as e:
@@ -192,6 +241,7 @@ async def play_next(guild: discord.Guild):
                 return
 
             player.current = track
+            player.last_played = track
             await send(player, f"🎵 Now playing: **{track.title}**")
             return
 
@@ -199,6 +249,23 @@ async def play_next(guild: discord.Guild):
         player.idle_since = time.monotonic()
         if was_playing:
             await send(player, "✅ Playlist finished.")
+
+
+async def pick_recommendation(player: GuildPlayer) -> Track | None:
+    """A recommended song based on the last one played, skipping recent repeats."""
+    seed = player.last_played
+    seed_id = youtube_id(seed.url) if seed else None
+    if not seed_id:
+        return None
+    try:
+        recs = await asyncio.to_thread(fetch_recommendations, seed_id)
+    except Exception as e:
+        log.warning("Autoplay lookup failed for %s: %s", seed.title, e)
+        return None
+    for vid, track in recs:
+        if vid not in player.history:
+            return track
+    return None
 
 
 async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
@@ -298,7 +365,7 @@ async def on_command_error(ctx, error):
         return
     if isinstance(error, commands.NotOwner):
         await ctx.send("❌ Only the bot owner can do that.")
-    elif isinstance(error, commands.MissingRequiredArgument):
+    elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
         await ctx.send(f"Usage: `{PREFIX}{ctx.command.qualified_name} {ctx.command.signature}`")
     elif isinstance(error, commands.NoPrivateMessage):
         await ctx.send("Commands only work in servers.")
@@ -425,6 +492,8 @@ async def plist(ctx):
         remaining = len(player.queue) - len(shown)
         if remaining > 0:
             lines.append(f"...and {remaining} more")
+    if ctx.guild.id in autoplay_guilds:
+        lines.append("📻 Autoplay is on")
 
     await ctx.send("\n".join(lines)[:2000])
 
@@ -438,6 +507,42 @@ async def clearlist(ctx):
         await ctx.send("🗑 Playlist cleared.")
     else:
         await ctx.send("❌ No tracks in the playlist.")
+
+
+@bot.command(aliases=["rm"])
+async def remove(ctx, number: int):
+    """Remove a song from the playlist by its number in $plist."""
+    player = get_player(ctx.guild.id)
+    if not player.queue:
+        await ctx.send("❌ No tracks in the playlist.")
+        return
+    if not 1 <= number <= len(player.queue):
+        await ctx.send(f"❌ Pick a number between 1 and {len(player.queue)}.")
+        return
+    track = player.queue[number - 1]
+    del player.queue[number - 1]
+    await ctx.send(f"🗑 Removed **{track.title}** from the playlist.")
+
+
+@bot.command(aliases=["ap"])
+async def autoplay(ctx):
+    """Toggle playing recommended songs when the playlist runs out."""
+    guild_id = ctx.guild.id
+    if guild_id in autoplay_guilds:
+        autoplay_guilds.discard(guild_id)
+        await ctx.send("📻 Autoplay **off**.")
+        return
+
+    autoplay_guilds.add(guild_id)
+    await ctx.send("📻 Autoplay **on**: I'll play recommended songs when the playlist runs out.")
+
+    # If the playlist already finished, start a recommendation right away
+    vc = ctx.voice_client
+    player = get_player(guild_id)
+    if (vc and vc.is_connected() and not (vc.is_playing() or vc.is_paused())
+            and not player.lock.locked() and player.last_played):
+        player.text_channel = ctx.channel
+        await play_next(ctx.guild)
 
 
 @bot.command(name="disconnect", aliases=["leave", "dc"])
@@ -460,7 +565,25 @@ async def shutdown(ctx):
     await bot.close()
 
 
+def claim_single_instance() -> socket.socket:
+    """Hold a local port for the lifetime of the process so a second copy can't start.
+
+    Two copies sharing one token keep kicking each other out of voice (close code 1006).
+    The OS frees the port automatically when the process exits, even on a crash.
+    """
+    port = int(os.getenv("INSTANCE_LOCK_PORT", "47821"))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: don't let anyone share the port
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        sys.exit("The bot is already running in another terminal. Stop that one first.")
+    return sock
+
+
 if __name__ == "__main__":
     if not TOKEN:
         sys.exit("DISCORD_TOKEN is not set. Add it to your .env file.")
+    _instance_lock = claim_single_instance()
     bot.run(TOKEN, root_logger=True)
